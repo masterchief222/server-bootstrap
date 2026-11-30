@@ -2,11 +2,14 @@
 .SYNOPSIS
     Provision and harden a fresh Debian/Ubuntu server: create an admin user, install
     SSH keys, copy install-docker.sh, harden sshd (custom port, key-only login, no
-    root), enable ufw + fail2ban + unattended-upgrades + sysctl hardening, and add a
-    validated local ~/.ssh/config entry.
+    root), enable ufw + unattended-upgrades + sysctl hardening, optionally install
+    Docker, and add a validated local ~/.ssh/config entry.
 
 .DESCRIPTION
-    Run as: powershell.exe -ExecutionPolicy Bypass -File .\new-server-ssh-config.ps1
+    Run as: pwsh -File .\new-server-ssh-config.ps1   (PowerShell 7+)
+
+    Every *.pub file next to this script is installed on the server, so each
+    machine that should reach the server keeps its public key in this folder.
 
     Lockout safety is the design constraint:
       * nothing touches the server until every local input validates and the plan
@@ -38,7 +41,7 @@
 
 .PARAMETER ExtraAllowPorts
     Additional TCP ports to open in ufw, e.g. -ExtraAllowPorts 80,443
-    Accepts a list or a single delimited string, because powershell.exe -File
+    Accepts a list or a single delimited string, because pwsh -File
     collapses "80,443" into one argument (and int-casts it to 80443).
 
 .PARAMETER KeepRootLogin
@@ -60,7 +63,18 @@
     -ExtraAllowPorts, where it would throttle ordinary traffic.
 
 .PARAMETER InstallFail2ban
-    Opt IN to installing fail2ban with an sshd jail. Off by default.
+    Opt IN to installing fail2ban with an sshd jail. Off by default and not
+    recommended: with key-only login it adds little, and its bans have locked our
+    own automation out of servers before. Use it only when you have a reason.
+
+.PARAMETER InstallDocker
+    Run install-docker.sh on the server as the last provisioning step.
+
+.PARAMETER DockerMirror
+    Docker Hub pull-through mirror written into /etc/docker/daemon.json when
+    -InstallDocker is used. Defaults to https://mirror.cloud.ir (works from
+    Iranian datacenters, Docker Hub itself is rate-limited/blocked from Iran).
+    Pass 'none' to configure no mirror.
 
 .PARAMETER DryRun
     Validate everything locally, print the plan, and exit without connecting.
@@ -75,6 +89,7 @@
     Requires the Posh-SSH module. Uses the Windows OpenSSH client (ssh, ssh-keygen)
     for extra validation when available.
 #>
+#Requires -Version 7.0
 
 [CmdletBinding()]
 param(
@@ -92,6 +107,8 @@ param(
     [switch]$InstallFail2ban,
     [switch]$SkipAutoUpdates,
     [switch]$SkipSysctl,
+    [switch]$InstallDocker,
+    [string]$DockerMirror = 'https://mirror.cloud.ir',
     [switch]$DryRun,
     [switch]$Yes,
     [string]$LogPath
@@ -100,7 +117,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $SessionId = $null
 
-# powershell.exe -File hands "80,443" over as ONE string, and [int[]] then reads it
+# pwsh -File hands "80,443" over as ONE string, and [int[]] then reads it
 # as 80443 via the thousands separator. Split whatever shape arrived.
 $ExtraPorts = @()
 foreach ($chunk in $ExtraAllowPorts) {
@@ -109,7 +126,7 @@ foreach ($chunk in $ExtraAllowPorts) {
 
 $Script:StartTime  = Get-Date
 $Script:StepNo     = 0
-$Script:TotalSteps = 12
+$Script:TotalSteps = 13
 $Script:WarnCount  = 0
 $Script:LogPath    = $null
 
@@ -659,7 +676,7 @@ try {
 }
 
 Write-Banner -Title 'NEW SERVER PROVISIONING + HARDENING' `
-             -Subtitle 'admin user . ssh keys . docker . sshd . ufw . fail2ban . auto-updates . sysctl'
+             -Subtitle 'admin user . ssh keys . sshd . ufw . auto-updates . sysctl . docker'
 if ($Script:LogPath) { Write-Field 'Log' $Script:LogPath 'DarkGray' }
 
 # ===========================================================================
@@ -754,6 +771,10 @@ if ($HaveDockerScript) {
     Write-Ok 'install-docker.sh found'
 } else {
     Write-Warn "install-docker.sh not found in $PSScriptRoot - it will not be copied"
+    if ($InstallDocker) { throw '-InstallDocker needs install-docker.sh next to this script.' }
+}
+if ($InstallDocker -and $DockerMirror -ne 'none' -and $DockerMirror -notmatch '^https://[A-Za-z0-9.-]+(:\d+)?/?$') {
+    throw "-DockerMirror must be an https://host URL or 'none' (got '$DockerMirror')."
 }
 
 # --- Posh-SSH --------------------------------------------------------------
@@ -832,6 +853,7 @@ if (-not $SkipFirewall -and $PortChanging) { Write-Detail "port $InitialPort sta
 Write-Field 'fail2ban'      $(if ($InstallFail2ban) { "install + sshd jail on port $SshPort" } else { 'off (-InstallFail2ban to enable)' })
 Write-Field 'Auto updates'  $(if ($SkipAutoUpdates) { 'skipped' } else { 'unattended-upgrades (security)' })
 Write-Field 'Kernel'        $(if ($SkipSysctl)      { 'skipped' } else { 'sysctl network + ASLR hardening' })
+Write-Field 'Docker'        $(if ($InstallDocker) { "install now (registry mirror: $DockerMirror)" } else { 'copy script only (-InstallDocker to run it)' })
 Write-Field 'ssh alias'     "$ServerAlias -> $ConfigPath"
 Write-Rule
 
@@ -865,6 +887,7 @@ $FirewallState = 'skipped'
 $Fail2banState = 'skipped'
 $UpdatesState  = 'skipped'
 $SysctlState   = 'skipped'
+$DockerState   = 'not installed (script copied)'
 $ConfigState   = 'not reached'
 $RolledBack    = $false
 $EffectivePort = $InitialPort
@@ -1056,6 +1079,31 @@ ufw status verbose | head -n 20
         Invoke-Remote -Command "tar czf '$BackupTar' -C / etc/ssh" -Label "backup /etc/ssh -> $BackupTar" | Out-Null
         Write-Detail "backup: $BackupTar"
 
+        # Post-quantum key exchange first (OpenSSH 9.0+ sntrup761, 9.9+ mlkem768),
+        # then the classic set. An algorithm name this sshd does not know makes
+        # `sshd -t` fail, so keep only the ones `ssh -Q` reports.
+        $want = @{
+            kex    = @('mlkem768x25519-sha256', 'sntrup761x25519-sha512', 'sntrup761x25519-sha512@openssh.com',
+                       'curve25519-sha256', 'curve25519-sha256@libssh.org',
+                       'diffie-hellman-group-exchange-sha256', 'diffie-hellman-group16-sha512')
+            cipher = @('chacha20-poly1305@openssh.com', 'aes256-gcm@openssh.com', 'aes128-gcm@openssh.com',
+                       'aes256-ctr', 'aes192-ctr', 'aes128-ctr')
+            mac    = @('hmac-sha2-512-etm@openssh.com', 'hmac-sha2-256-etm@openssh.com', 'umac-128-etm@openssh.com')
+        }
+        $have = @{}
+        foreach ($q in 'kex', 'cipher', 'mac') {
+            $r = Invoke-Remote -Command "ssh -Q $q" -Label "ssh -Q $q" -AllowFail
+            $have[$q] = @(@($r.Output) | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
+        }
+        $pick = {
+            param($k)
+            if ($have[$k].Count -eq 0) { return ($want[$k] | Where-Object { $_ -notmatch 'mlkem|sntrup' }) -join ',' }
+            return (@($want[$k] | Where-Object { $have[$k] -contains $_ })) -join ','
+        }
+        $KexList = & $pick 'kex'; $CipherList = & $pick 'cipher'; $MacList = & $pick 'mac'
+        if (-not $KexList -or -not $CipherList -or -not $MacList) { throw 'Server OpenSSH supports none of the preferred algorithms in one class - refusing to write an unusable config.' }
+        Write-Detail "kex: $KexList"
+
         $conf = @(
             "# Managed by new-server-ssh-config.ps1 - $stamp",
             "Port $SshPort",
@@ -1077,10 +1125,10 @@ ufw status verbose | head -n 20
             'PermitUserEnvironment no',
             'LogLevel VERBOSE',
             '',
-            '# Modern algorithms only (all present in OpenSSH >= 7.4).',
-            'KexAlgorithms curve25519-sha256,curve25519-sha256@libssh.org,diffie-hellman-group-exchange-sha256,diffie-hellman-group16-sha512',
-            'Ciphers chacha20-poly1305@openssh.com,aes256-gcm@openssh.com,aes128-gcm@openssh.com,aes256-ctr,aes192-ctr,aes128-ctr',
-            'MACs hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com,umac-128-etm@openssh.com'
+            '# Modern algorithms only, filtered to what this OpenSSH build supports.',
+            "KexAlgorithms $KexList",
+            "Ciphers $CipherList",
+            "MACs $MacList"
         )
         if (-not $KeepRootLogin -and $SafeToLockDown)    { $conf += 'PermitRootLogin no' }
         if (-not $KeepPasswordAuth -and $SafeToLockDown) { $conf += 'PasswordAuthentication no' }
@@ -1118,7 +1166,10 @@ fi
         # NOTE: no socket handling here - it is done together with the restart
         # below, because the two decisions are the same decision.
 
-        Invoke-Remote -Command 'SSHD=$(command -v sshd || echo /usr/sbin/sshd); "$SSHD" -t' -Label 'sshd -t (validate config)' | Out-Null
+        # In socket-activated mode (Ubuntu 24.04) ssh.service never ran, so its
+        # RuntimeDirectory /run/sshd may not exist and `sshd -t` fails with
+        # "Missing privilege separation directory".
+        Invoke-Remote -Command 'mkdir -p /run/sshd && chmod 755 /run/sshd; SSHD=$(command -v sshd || echo /usr/sbin/sshd); "$SSHD" -t' -Label 'sshd -t (validate config)' | Out-Null
         Write-Detail 'sshd -t: config valid'
 
         # Ubuntu 22.10+ (including 24.04 LTS) listens through ssh.socket by default.
@@ -1354,6 +1405,26 @@ fi
         $SysctlState = 'applied'
         Write-Ok 'sysctl hardening applied'
     }
+
+    # -- 12. docker ---------------------------------------------------------
+    Write-Step 'Installing Docker'
+    if (-not $InstallDocker) {
+        Write-Skip "not requested - run later with: ssh $ServerAlias 'sudo ./install-docker.sh'"
+    } else {
+        $mirrorEnv = if ($DockerMirror -eq 'none') { '' } else { "REGISTRY_MIRROR='$DockerMirror' " }
+        $d = Invoke-Remote -Command "${mirrorEnv}DOCKER_USER='$NewUser' bash /home/$NewUser/install-docker.sh > /root/install-docker.log 2>&1; rc=`$?; tail -n 12 /root/install-docker.log; exit `$rc" `
+                           -Label 'install-docker.sh' -TimeoutSec 900 -AllowFail
+        Show-RemoteOutput $d
+        # A failed Docker install must not abort the run: sshd is already moved, and
+        # the local ~/.ssh/config entry and summary still have to be written.
+        if ($d.ExitStatus -ne 0) {
+            $DockerState = "install FAILED (exit $($d.ExitStatus)) - see /root/install-docker.log on the server"
+            Write-Warn $DockerState
+        } else {
+            $DockerState = (Get-RemoteText (Invoke-Remote -Command "docker --version" -Label 'docker --version' -AllowFail))
+            Write-Ok $DockerState
+        }
+    }
 }
 catch {
     Write-Host ''
@@ -1371,7 +1442,7 @@ finally {
 }
 
 # ===========================================================================
-# 12. Local ~/.ssh/config
+# 13. Local ~/.ssh/config
 # ===========================================================================
 
 Write-Step "Updating $ConfigPath"
@@ -1476,6 +1547,7 @@ Write-Field 'Firewall'      $FirewallState
 Write-Field 'fail2ban'      $Fail2banState
 Write-Field 'Auto updates'  $UpdatesState
 Write-Field 'Kernel'        $SysctlState
+Write-Field 'Docker'        $DockerState
 Write-Field 'ssh config'    $ConfigState $(if ($ConfigValid) { 'White' } else { 'Yellow' })
 Write-Field 'Config backup' $ConfigBackup 'DarkGray'
 Write-Field 'Warnings'      "$Script:WarnCount" $(if ($Script:WarnCount -gt 0) { 'Yellow' } else { 'Green' })
@@ -1486,7 +1558,7 @@ Write-Rule 'DarkCyan'
 Write-Host ''
 Write-Host '  NEXT STEPS' -ForegroundColor Cyan
 Write-Host "    ssh $ServerAlias" -ForegroundColor White
-if ($HaveDockerScript) {
+if ($HaveDockerScript -and -not $InstallDocker) {
     Write-Host "    ssh $ServerAlias 'sudo ./install-docker.sh'" -ForegroundColor White -NoNewline
     Write-Host '   # installs Docker, adds you to the docker group' -ForegroundColor DarkGray
 }
